@@ -34,6 +34,9 @@ from stingray.lombscargle import (
     LombScarglePowerspectrum,
     LombScargleCrossspectrum,
 )
+from stingray.multiband_lombscargle import (
+    MultibandLombScarglePowerspectrum,
+)
 from stingray.multitaper import (
     Multitaper,
 )
@@ -79,6 +82,7 @@ __all__ = [
     "DynamicalCrossspectrum",
     "LombScarglePowerspectrum",
     "LombScargleCrossspectrum",
+    "MultibandLombScarglePowerspectrum",
     "Multitaper",
     "CrossCorrelation",
     "AutoCorrelation",
