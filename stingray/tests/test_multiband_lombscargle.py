@@ -6,7 +6,10 @@ from typing import Any, Optional, TypeVar, cast
 from stingray.events import EventList
 from stingray.lightcurve import Lightcurve
 from stingray.lombscargle import LombScargleCrossspectrum, LombScarglePowerspectrum
-from stingray.multiband_lombscargle import MultibandLombScarglePowerspectrum
+from stingray.multiband_lombscargle import (
+    MultibandLombScargleCrossspectrum,
+    MultibandLombScarglePowerspectrum,
+)
 
 rng = np.random.RandomState(20150907)
 T = TypeVar("T")
@@ -248,3 +251,164 @@ class TestMultibandLombScarglePowerspectrum:
         assert np.isfinite(rms)
         assert np.isfinite(rms_err)
         assert rms > 0
+
+
+class TestMultibandLombScargleCrossspectrum:
+    @classmethod
+    def setup_class(cls):
+        cls.dt = 0.1
+        cls.time = np.arange(1000) * cls.dt
+        cls.freq_true = 0.237
+        cls.lcs = [
+            Lightcurve(
+                cls.time,
+                rng.poisson(20 + amplitude * np.sin(2 * np.pi * cls.freq_true * cls.time + phase)),
+                dt=cls.dt,
+            )
+            for amplitude, phase in [(3, 0), (6, 0.4), (2, 0.8)]
+        ]
+
+    @pytest.mark.parametrize(
+        "method",
+        ["fast", pytest.param("slow", marks=pytest.mark.slow)],
+    )
+    def test_single_band_equals_lombscargle(self, method):
+        mbc = MultibandLombScargleCrossspectrum([self.lcs[0]], norm="none", method=method)
+        cs = LombScargleCrossspectrum(self.lcs[0], self.lcs[0], norm="none", method=method)
+
+        assert np.array_equal(_required(mbc.freq), _required(cs.freq))
+        assert np.array_equal(_required(mbc.unnorm_power)[0, 0], _required(cs.unnorm_power))
+        assert np.array_equal(_required(mbc.power)[0, 0], _required(cs.power))
+
+    def test_single_band_leahy_matches_lombscargle(self):
+        mbc = MultibandLombScargleCrossspectrum([self.lcs[0]], norm="leahy")
+        cs = LombScargleCrossspectrum(self.lcs[0], self.lcs[0], norm="leahy")
+
+        assert np.allclose(_required(mbc.power)[0, 0], _required(cs.power))
+
+    def test_diagonal_equals_single_band_powers(self):
+        mbc = MultibandLombScargleCrossspectrum(self.lcs, norm="none")
+        matrix = _required(mbc.unnorm_power)
+        for i, lc in enumerate(self.lcs):
+            ls = LombScarglePowerspectrum(lc, norm="none")
+
+            assert np.array_equal(_required(ls.freq), _required(mbc.freq))
+            assert np.array_equal(matrix[i, i], _required(ls.unnorm_power))
+
+    def test_matrix_is_hermitian(self):
+        mbc = MultibandLombScargleCrossspectrum(self.lcs, norm="none")
+        matrix = _required(mbc.unnorm_power)
+        transposed = np.conj(np.transpose(matrix, (1, 0, 2)))
+        diagonal = np.array([matrix[i, i] for i in range(_required(mbc.n_bands))])
+
+        assert np.allclose(matrix, transposed)
+        assert np.allclose(diagonal.imag, 0)
+        assert np.all(diagonal.real >= 0)
+
+    def test_lag_matches_single_band_cross(self):
+        time = np.arange(2000) * 0.05
+        freq_true = 0.5
+        delay = 0.1
+        lc_ref = Lightcurve(time, 20 + 5 * np.sin(2 * np.pi * freq_true * time), dt=0.05)
+        lc_delayed = Lightcurve(
+            time,
+            20 + 5 * np.sin(2 * np.pi * freq_true * (time - delay)),
+            dt=0.05,
+        )
+        mbc = MultibandLombScargleCrossspectrum([lc_ref, lc_delayed], norm="none")
+        freq, lag, lag_err = mbc.lag_spectrum(reference_band=0)
+        cs = LombScargleCrossspectrum(lc_delayed, lc_ref, norm="none")
+        peak = np.argmin(np.abs(freq - freq_true))
+
+        assert np.array_equal(freq, _required(cs.freq))
+        assert np.allclose(lag[1], cs.time_lag())
+        assert np.isclose(lag[1, peak], delay, atol=0.01)
+        assert np.allclose(lag[0], 0)
+        assert lag_err is None
+
+    def test_async_gti_pairs_are_nan_not_errors(self):
+        time = np.arange(1000) * 0.1 + 0.05
+        counts = np.full(time.size, 10.0)
+        lc_ref = Lightcurve(time, counts, dt=0.1, gti=[[0, 10]])
+        lc_other = Lightcurve(time, counts + 1, dt=0.1, gti=[[20, 30]])
+        mbc = MultibandLombScargleCrossspectrum([lc_ref, lc_other], norm="none")
+        matrix = _required(mbc.unnorm_power)
+
+        assert np.all(np.isnan(matrix[0, 1]))
+        assert np.all(np.isnan(matrix[1, 0]))
+        assert np.all(np.isfinite(matrix[0, 0]))
+        assert np.all(np.isfinite(matrix[1, 1]))
+        with pytest.raises(ValueError, match="no overlapping GTIs"):
+            mbc.lag_spectrum(reference_band=0)
+
+    def test_async_gti_too_few_bins_raises_on_lag(self):
+        time = np.arange(1000) * 0.1 + 0.05
+        counts = np.full(time.size, 10.0)
+        lc_ref = Lightcurve(time, counts, dt=0.1, gti=[[0, 10], [20, 30], [80, 100]])
+        lc_other = Lightcurve(
+            time, counts + 1, dt=0.1, gti=[[9.9, 10], [29.9, 30], [40, 79.8]]
+        )
+        mbc = MultibandLombScargleCrossspectrum([lc_ref, lc_other], norm="none")
+
+        with pytest.raises(ValueError, match="at least 3 bins in overlapping GTIs"):
+            mbc.lag_spectrum(reference_band=0)
+
+    def test_single_band_with_gtis_matches_lombscargle(self):
+        time = np.arange(1000) * self.dt
+        gtis = np.array([[10.0, 30.0], [50.0, 90.0]])
+        good = ((time >= gtis[0, 0]) & (time < gtis[0, 1])) | (
+            (time >= gtis[1, 0]) & (time < gtis[1, 1])
+        )
+        counts = np.where(good, rng.poisson(20 + 4 * np.sin(2 * np.pi * 0.237 * time)), 1000)
+        errors = np.where(good, 1.0, 100.0)
+        lc = Lightcurve(time, counts, err=errors, err_dist="gauss", dt=self.dt, gti=gtis)
+        mbc = MultibandLombScargleCrossspectrum([lc], norm="none")
+        cs = LombScargleCrossspectrum(lc, lc, norm="none")
+
+        assert np.array_equal(_required(mbc.freq), _required(cs.freq))
+        assert np.array_equal(_required(mbc.unnorm_power)[0, 0], _required(cs.unnorm_power))
+        assert np.array_equal(_required(mbc.power)[0, 0], _required(cs.power))
+
+    def test_different_binning_raises_for_frac_norm(self):
+        different_time = np.arange(self.time.size) * 0.2
+        different_dt = Lightcurve(different_time, self.lcs[1].counts, dt=0.2)
+        with pytest.raises(ValueError, match="requires all bands to share the same bin time"):
+            MultibandLombScargleCrossspectrum([self.lcs[0], different_dt], norm="frac")
+
+    def test_invalid_inputs(self):
+        with pytest.raises(TypeError):
+            MultibandLombScargleCrossspectrum(cast(Any, 1))
+        with pytest.raises(ValueError, match="method must be one of"):
+            MultibandLombScargleCrossspectrum(self.lcs, method="bogus")
+        with pytest.raises(ValueError, match="norm must be one of"):
+            MultibandLombScargleCrossspectrum(self.lcs, norm="bogus")
+
+        events = EventList(time=np.arange(10.0))
+        with pytest.raises(ValueError, match="Energy specification"):
+            MultibandLombScargleCrossspectrum(events, dt=1)
+
+        mbc = MultibandLombScargleCrossspectrum(self.lcs, norm="none")
+        for invalid_reference in [True, 0.5, -1]:
+            with pytest.raises(ValueError, match="reference_band must be an index"):
+                mbc.lag_spectrum(reference_band=cast(Any, invalid_reference))
+
+    def test_disabled_single_band_methods(self):
+        mbc = MultibandLombScargleCrossspectrum(self.lcs, norm="none")
+        method_names = [
+            "phase_lag",
+            "time_lag",
+            "coherence",
+            "rebin",
+            "rebin_log",
+            "compute_rms",
+        ]
+        for method_name in method_names:
+            with pytest.raises(AttributeError, match="Not applicable"):
+                getattr(mbc, method_name)()
+
+    def test_empty_object(self):
+        mbc = MultibandLombScargleCrossspectrum()
+        assert mbc.freq is None
+        assert mbc.n_bands is None
+        with pytest.raises(ValueError, match="empty multiband periodogram"):
+            mbc.lag_spectrum()
