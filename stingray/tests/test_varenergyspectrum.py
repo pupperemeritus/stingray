@@ -133,9 +133,10 @@ class TestVarEnergySpectrum(object):
         events = EventList(
             [0.09, 0.21, 0.23, 0.32, 0.4, 0.54], energy=[0, 0, 0, 0, 1, 1], gti=[[0, 0.65]]
         )
-        # Test using a list instead of tuple
-        # with pytest.raises(ValueError):
-        vespec = DummyVarEnergy(events, [0.0, 10000], [0, 1, 2, "lin"], bin_time=0.1)
+        # A list is interpreted as explicit band edges, so a tuple-like list
+        # with the distribution name in it is not a valid specification.
+        with pytest.raises(ValueError, match="tuple or a list of numbers"):
+            DummyVarEnergy(events, [0.0, 10000], [0, 1, 2, "lin"], bin_time=0.1)
 
     def test_energy_spec_wrong_str(self):
         events = EventList(

@@ -190,6 +190,94 @@ def _decode_energy_specification(energy_spec):
     return energies
 
 
+def _energy_spec_to_edges(energy_spec):
+    """Return the energy band edges from an energy specification.
+
+    Parameters
+    ----------
+    energy_spec : tuple or iterable
+        Either a tuple ``(emin, emax, N, "lin" | "log")``, or an explicit
+        iterable of band edges.
+
+    Returns
+    -------
+    energies : numpy.ndarray
+        The lower/upper edges of the energy bands.
+
+    Examples
+    --------
+    >>> assert np.allclose(_energy_spec_to_edges((0, 2, 2, 'lin')), [0, 1, 2])
+    >>> assert np.allclose(_energy_spec_to_edges([0.5, 1.5, 2.5]), [0.5, 1.5, 2.5])
+    """
+    if isinstance(energy_spec, tuple):
+        return np.asarray(_decode_energy_specification(energy_spec))
+
+    if isinstance(energy_spec, Iterable) and not isinstance(energy_spec, str):
+        try:
+            energies = np.asanyarray(energy_spec, dtype=float)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"Energy specification must be a tuple or a list of numbers"
+                f" (input: {energy_spec})"
+            ) from exc
+        if energies.ndim != 1:
+            raise ValueError(f"Energy specification must be one-dimensional (input: {energy_spec})")
+        if energies.size < 2:
+            raise ValueError("Energy specification must contain at least two edges")
+        if np.any(np.diff(energies) <= 0):
+            raise ValueError("Energy bins must be strictly increasing")
+        return energies
+
+    raise ValueError(f"Energy specification must be a tuple or a list (input: {energy_spec})")
+
+
+def _energy_bands_to_lightcurves(events, energies, dt, use_pi=False):
+    """Split an event list into one binned light curve per energy band.
+
+    Parameters
+    ----------
+    events : `stingray.events.EventList`
+        The event list to split.
+
+    energies : iterable of float
+        The band edges, in keV or in PI channels depending on ``use_pi``.
+
+    dt : float
+        The bin time of the light curves.
+
+    Other Parameters
+    ----------------
+    use_pi : bool, default False
+        Use the PI channel instead of the energy in keV.
+
+    Returns
+    -------
+    lcs : list of :class:`stingray.lightcurve.Lightcurve`
+        One light curve per band, in the order of ``energies``.
+
+    band_labels : list of str
+        The labels of the bands, e.g. ``"0.5-1.5"``.
+    """
+    if use_pi:
+        energy_values = getattr(events, "pi", None)
+        channel = "PI channels"
+    else:
+        energy_values = events.energy
+        channel = "energy values"
+    if energy_values is None:
+        raise ValueError(f"The event list has no {channel}")
+
+    lcs = []
+    band_labels = []
+    for elow, ehigh in zip(energies[:-1], energies[1:]):
+        band_events = events.filter_energy_range([elow, ehigh], use_pi=use_pi)
+        if band_events.time is None or np.size(band_events.time) == 0:
+            raise ValueError(f"Energy band [{elow:g}, {ehigh:g}) contains no events")
+        lcs.append(band_events.to_lc(dt))
+        band_labels.append(f"{elow:g}-{ehigh:g}")
+    return lcs, band_labels
+
+
 class VarEnergySpectrum(StingrayObject, metaclass=ABCMeta):
     """
     Base class for variability-energy spectrum.
@@ -287,14 +375,14 @@ class VarEnergySpectrum(StingrayObject, metaclass=ABCMeta):
         return_complex=False,
         min_phot_per_segment=10,
     ):
-        if isinstance(energy_spec, tuple):
-            energies = _decode_energy_specification(energy_spec)
-        elif isinstance(energy_spec, Iterable) and not isinstance(energy_spec, str):
-            energies = np.asanyarray(energy_spec)
-        elif events is not None:
-            raise ValueError(
-                f"Energy specification must be a tuple or a list (input: {energy_spec})"
-            )
+        if energy_spec is None:
+            energies = None
+            if events is not None:
+                raise ValueError(
+                    f"Energy specification must be a tuple or a list (input: {energy_spec})"
+                )
+        else:
+            energies = _energy_spec_to_edges(energy_spec)
 
         # This will be set to True in ComplexCovariance
         self.return_complex = return_complex
