@@ -147,6 +147,15 @@ Dynamical Crossspectrum
 
 ----
 
+Multiband Lomb-Scargle Cross Spectrum
+-------------------------------------
+
+.. autoclass:: stingray.MultibandLombScargleCrossspectrum
+   :members:
+   :inherited-members:
+
+----
+
 Multiband Lomb-Scargle Powerspectrum
 ------------------------------------
 
