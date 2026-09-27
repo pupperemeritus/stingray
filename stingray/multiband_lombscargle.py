@@ -9,7 +9,7 @@ from .gti import create_gti_mask, cross_two_gtis
 from .lightcurve import Lightcurve
 from .lombscargle import LombScargleCrossspectrum, _autofrequency, _ls_cross
 from .utils import simon
-from .varenergyspectrum import _decode_energy_specification
+from .varenergyspectrum import _energy_bands_to_lightcurves, _energy_spec_to_edges
 
 __all__ = ["MultibandLombScargleCrossspectrum", "MultibandLombScarglePowerspectrum"]
 
@@ -68,10 +68,11 @@ class MultibandLombScargleCrossspectrum(LombScargleCrossspectrum):
         The time resolution of the light curve. Only needed when constructing
         light curves in the case where ``data`` is an :class:`EventList`.
 
-    energy_spec: tuple ``(elow, ehigh, nbins, "lin"|"log")``
-        The energy specification of the bands. Only used when ``data`` is an
-        :class:`EventList`. It gets parsed by
-        :func:`stingray.varenergyspectrum._decode_energy_specification`.
+    energy_spec: tuple ``(elow, ehigh, nbins, "lin"|"log")`` or list of edges
+        The energy specification of the bands. A tuple is decoded by
+        :func:`stingray.varenergyspectrum._decode_energy_specification`; a list
+        or array is used as explicit, possibly non-uniform, band edges. Only
+        used when ``data`` is an :class:`EventList`.
 
     use_pi: bool, default ``False``
         Use channel instead of energy in the energy filter. Only used when
@@ -118,6 +119,13 @@ class MultibandLombScargleCrossspectrum(LombScargleCrossspectrum):
 
     energy_edges: numpy.ndarray or ``None``
         The edges of the energy bands, if ``data`` is an :class:`EventList`.
+
+    energy_intervals: list of tuples or ``None``
+        The lower and upper edge of each energy band, in the same order as
+        ``band_labels``.
+
+    energy: numpy.ndarray or ``None``
+        The centers of the energy bands.
 
     lcs: list of :class:`stingray.lightcurve.Lightcurve`
         The light curves of the single bands.
@@ -190,6 +198,15 @@ class MultibandLombScargleCrossspectrum(LombScargleCrossspectrum):
 
     main_array_attr = "freq"
     type = "crossspectrum"
+    not_array_attr = [
+        "energy",
+        "energy_intervals",
+        "energy_edges",
+        "cross_matrix",
+        "band_powers",
+        "band_weights",
+        "power_sumsq",
+    ]
 
     freq: Optional[np.ndarray]
     power: Optional[np.ndarray]
@@ -203,6 +220,8 @@ class MultibandLombScargleCrossspectrum(LombScargleCrossspectrum):
     band_labels: Optional[List[Any]]
     n_bands: Optional[int]
     energy_edges: Optional[np.ndarray]
+    energy_intervals: Optional[List[Any]]
+    energy: Optional[np.ndarray]
 
     def __init__(
         self,
@@ -354,6 +373,8 @@ class MultibandLombScargleCrossspectrum(LombScargleCrossspectrum):
         self.n_bands = None
         self.cross_matrix = None
         self.energy_edges = None
+        self.energy_intervals = None
+        self.energy = None
 
     def _initial_checks(
         self,
@@ -406,25 +427,18 @@ class MultibandLombScargleCrossspectrum(LombScargleCrossspectrum):
                 raise ValueError("Energy specification must be a tuple or a list")
             if data.time is None or np.size(data.time) == 0:
                 raise ValueError("The event list contains no events")
-            energy_values = getattr(data, "pi", None) if use_pi else data.energy
-            if energy_values is None:
-                channel = "PI channels" if use_pi else "energy values"
-                raise ValueError(f"The event list has no {channel}")
             if band_labels is not None:
                 simon("band_labels is ignored when data is an EventList")
-            energies = np.asarray(_decode_energy_specification(energy_spec))
-            lcs = []
-            band_labels = []
-            for elow, ehigh in zip(energies[:-1], energies[1:]):
-                events = data.filter_energy_range([elow, ehigh], use_pi=use_pi)
-                if events.time is None or np.size(events.time) == 0:
-                    raise ValueError(f"Energy band [{elow:g}, {ehigh:g}) contains no events")
-                lcs.append(events.to_lc(dt))
-                band_labels.append(f"{elow:g}-{ehigh:g}")
+            energies = _energy_spec_to_edges(energy_spec)
+            lcs, band_labels = _energy_bands_to_lightcurves(data, energies, dt, use_pi=use_pi)
             self.energy_edges = energies
+            self.energy_intervals = list(zip(energies[:-1], energies[1:]))
+            self.energy = 0.5 * (energies[:-1] + energies[1:])
             return lcs, band_labels
 
         self.energy_edges = None
+        self.energy_intervals = None
+        self.energy = None
         lcs = list(data)
         if band_labels is None:
             band_labels = list(range(len(lcs)))
@@ -674,10 +688,11 @@ class MultibandLombScarglePowerspectrum(MultibandLombScargleCrossspectrum):
         The time resolution of the light curve. Only needed when constructing
         light curves in the case where ``data`` is an :class:`EventList`.
 
-    energy_spec: tuple ``(elow, ehigh, nbins, "lin"|"log")``
-        The energy specification of the bands. Only used when ``data`` is an
-        :class:`EventList`. It gets parsed by
-        :func:`stingray.varenergyspectrum._decode_energy_specification`.
+    energy_spec: tuple ``(elow, ehigh, nbins, "lin"|"log")`` or list of edges
+        The energy specification of the bands. A tuple is decoded by
+        :func:`stingray.varenergyspectrum._decode_energy_specification`; a list
+        or array is used as explicit, possibly non-uniform, band edges. Only
+        used when ``data`` is an :class:`EventList`.
 
     use_pi: bool, default ``False``
         Use channel instead of energy in the energy filter. Only used when
@@ -735,6 +750,13 @@ class MultibandLombScarglePowerspectrum(MultibandLombScargleCrossspectrum):
 
     energy_edges: numpy.ndarray or ``None``
         The edges of the energy bands, if ``data`` is an :class:`EventList`.
+
+    energy_intervals: list of tuples or ``None``
+        The lower and upper edge of each energy band, in the same order as
+        ``band_labels``.
+
+    energy: numpy.ndarray or ``None``
+        The centers of the energy bands.
 
     lcs: list of :class:`stingray.lightcurve.Lightcurve`
         The light curves of the single bands.

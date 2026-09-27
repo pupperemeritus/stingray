@@ -135,6 +135,42 @@ class TestMultibandLombScarglePowerspectrum:
         assert np.allclose(_required(mb_events.freq), _required(mb_lcs.freq))
         assert np.allclose(_required(mb_events.power), _required(mb_lcs.power))
 
+    def test_energy_spec_as_edge_list(self):
+        n_events = 4000
+        times = np.sort(rng.uniform(0, 100, n_events))
+        energies = 1.0 + rng.randint(0, 4, n_events)
+        events = EventList(time=times, energy=energies, gti=[[10, 40], [60, 90]])
+        edges = np.array([0.5, 1.5, 3.5, 4.5])
+
+        mb_edges = MultibandLombScarglePowerspectrum(
+            events, dt=self.dt, energy_spec=list(edges), norm="leahy"
+        )
+        lcs = [
+            events.filter_energy_range([low, high]).to_lc(self.dt)
+            for low, high in zip(edges[:-1], edges[1:])
+        ]
+        mb_lcs = MultibandLombScarglePowerspectrum(lcs, norm="leahy")
+
+        assert np.array_equal(_required(mb_edges.energy_edges), edges)
+        assert np.allclose(_required(mb_edges.energy_intervals), list(zip(edges[:-1], edges[1:])))
+        assert np.allclose(_required(mb_edges.energy), 0.5 * (edges[:-1] + edges[1:]))
+        assert _required(mb_edges.n_bands) == 3
+        assert np.allclose(_required(mb_edges.power), _required(mb_lcs.power))
+
+    def test_energy_spec_edge_list_validation(self):
+        events = EventList(time=np.arange(10.0), energy=np.ones(10))
+        with pytest.raises(ValueError, match="at least two edges"):
+            MultibandLombScarglePowerspectrum(events, dt=1, energy_spec=[1.0])
+        with pytest.raises(ValueError, match="strictly increasing"):
+            MultibandLombScarglePowerspectrum(events, dt=1, energy_spec=[1.0, 2.0, 1.5])
+
+    def test_lightcurve_input_has_no_energy_attributes(self):
+        mb = MultibandLombScarglePowerspectrum(self.lcs, norm="leahy")
+
+        assert mb.energy_edges is None
+        assert mb.energy_intervals is None
+        assert mb.energy is None
+
     def test_lag_spectrum_recovers_known_delay(self):
         time = np.arange(2000) * 0.05
         freq_true = 0.5
@@ -405,6 +441,26 @@ class TestMultibandLombScargleCrossspectrum:
         for method_name in method_names:
             with pytest.raises(AttributeError, match="Not applicable"):
                 getattr(mbc, method_name)()
+
+    def test_band_arrays_are_not_array_attributes(self):
+        mbc = MultibandLombScargleCrossspectrum(self.lcs, norm="none")
+        mbp = MultibandLombScarglePowerspectrum(self.lcs, norm="none")
+
+        for attr in [
+            "energy",
+            "energy_intervals",
+            "energy_edges",
+            "cross_matrix",
+            "band_powers",
+            "band_weights",
+            "power_sumsq",
+        ]:
+            assert attr not in mbc.array_attrs()
+            assert attr not in mbp.array_attrs()
+
+        # Per-frequency arrays still are array attributes.
+        assert "power" in mbp.array_attrs()
+        assert "unnorm_power" in mbp.array_attrs()
 
     def test_empty_object(self):
         mbc = MultibandLombScargleCrossspectrum()
