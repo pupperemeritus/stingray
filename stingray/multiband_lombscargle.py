@@ -15,7 +15,9 @@ from .varenergyspectrum import _energy_bands_to_lightcurves, _energy_spec_to_edg
 __all__ = ["MultibandLombScargleCrossspectrum", "MultibandLombScarglePowerspectrum"]
 
 
-def _lightcurves_from_timeseries(ts, flux_attrs, error_flux_attrs=None, skip_checks=False):
+def _lightcurves_from_timeseries(
+    ts, flux_attrs, error_flux_attrs=None, skip_checks=False, gti=None
+):
     """Split a :class:`stingray.StingrayTimeseries` into one light curve per band.
 
     Parameters
@@ -36,6 +38,9 @@ def _lightcurves_from_timeseries(ts, flux_attrs, error_flux_attrs=None, skip_che
     skip_checks : bool, default False
         Skip the checks in the :class:`stingray.lightcurve.Lightcurve`
         constructor, for unevenly sampled time stamps.
+
+    gti : ``[[gti0_0, gti0_1], ...]``, optional, default ``None``
+        Good time intervals to use instead of the ones in ``ts``.
 
     Returns
     -------
@@ -79,7 +84,7 @@ def _lightcurves_from_timeseries(ts, flux_attrs, error_flux_attrs=None, skip_che
                 counts,
                 err=err,
                 err_dist=err_dist,
-                gti=ts.gti,
+                gti=ts.gti if gti is None else gti,
                 dt=ts.dt,
                 mjdref=ts.mjdref,
                 # Without a bin time the even-sampling check in Lightcurve has
@@ -88,6 +93,104 @@ def _lightcurves_from_timeseries(ts, flux_attrs, error_flux_attrs=None, skip_che
             )
         )
     return lcs, list(flux_attrs)
+
+
+def _reject_single_band_only_args(
+    ts2=None,
+    flux_attr=None,
+    error_flux_attr=None,
+    segment_size=None,
+    power_type="all",
+    silent=False,
+    fullspec=False,
+    use_common_mean=True,
+    channels_overlap=False,
+):
+    """Reject arguments that only the single-band ``from_stingray_timeseries`` uses.
+
+    The multiband loader shares the parameter list of
+    :meth:`stingray.crossspectrum.Crossspectrum.from_stingray_timeseries` so that
+    the two can be overridden interchangeably, but the two time series, single
+    flux attribute and averaging options of that loader have no multiband
+    meaning. Silently ignoring them would produce a spectrum built from the
+    wrong data, so they must be left at their defaults.
+    """
+    offending = []
+    for name, value in [
+        ("ts2", ts2),
+        ("flux_attr", flux_attr),
+        ("error_flux_attr", error_flux_attr),
+        ("segment_size", segment_size),
+    ]:
+        # StingrayTimeseries.__eq__ raises for non-timeseries operands, so
+        # compare against None by identity instead of by equality.
+        if value is not None:
+            offending.append(name)
+    if power_type != "all":
+        offending.append("power_type")
+    if silent:
+        offending.append("silent")
+    if fullspec:
+        offending.append("fullspec")
+    if not use_common_mean:
+        offending.append("use_common_mean")
+    if channels_overlap:
+        offending.append("channels_overlap")
+    if offending:
+        raise TypeError(
+            f"{', '.join(offending)} only applies to the single-band loaders and must be"
+            " left at its default. For a multiband spectrum, pass one time series and"
+            " flux_attrs=['band0', 'band1', ...], with optional error_flux_attrs and"
+            " band_labels."
+        )
+
+
+def _multiband_from_stingray_timeseries(
+    cls,
+    ts,
+    flux_attrs,
+    error_flux_attrs=None,
+    band_labels=None,
+    norm="none",
+    gti=None,
+    method="fast",
+    min_freq=None,
+    max_freq=None,
+    df=None,
+    oversampling=5,
+    skip_checks=False,
+):
+    """Build a multiband spectrum of class ``cls`` from a time series."""
+    if not isinstance(ts, StingrayTimeseries):
+        raise TypeError("The input time series must be a StingrayTimeseries object")
+    if (ts.dt is None or ts.dt == 0) and max_freq is None:
+        raise ValueError("The time series has no dt. Set ts.dt or pass max_freq")
+
+    lcs, default_labels = _lightcurves_from_timeseries(
+        ts,
+        flux_attrs,
+        error_flux_attrs=error_flux_attrs,
+        skip_checks=skip_checks,
+        gti=gti,
+    )
+    if band_labels is None:
+        band_labels = default_labels
+    else:
+        band_labels = list(band_labels)
+        if len(band_labels) != len(lcs):
+            raise ValueError("band_labels must have the same length as flux_attrs")
+
+    return cls(
+        lcs,
+        band_labels=band_labels,
+        norm=norm,
+        method=method,
+        min_freq=min_freq,
+        max_freq=max_freq,
+        df=df,
+        oversampling=oversampling,
+        skip_checks=skip_checks,
+    )
 
 
 class MultibandLombScargleCrossspectrum(LombScargleCrossspectrum):
@@ -569,16 +672,23 @@ class MultibandLombScargleCrossspectrum(LombScargleCrossspectrum):
 
         return int(np.max(n_bins)), nphots, variance
 
-    # The inherited Crossspectrum.from_stingray_timeseries builds a single-band
-    # cross spectrum from two time series, so its signature cannot apply here.
-    @classmethod
-    def from_stingray_timeseries(  # ty: ignore[invalid-method-override]
-        cls,
-        ts,
-        flux_attrs,
+    @staticmethod
+    def from_stingray_timeseries(
+        ts1,
+        ts2=None,
+        flux_attr=None,
+        error_flux_attr=None,
+        segment_size=None,
+        norm="none",
+        power_type="all",
+        silent=False,
+        fullspec=False,
+        use_common_mean=True,
+        gti=None,
+        channels_overlap=False,
+        flux_attrs=None,
         error_flux_attrs=None,
         band_labels=None,
-        norm="none",
         method="fast",
         min_freq=None,
         max_freq=None,
@@ -588,21 +698,29 @@ class MultibandLombScargleCrossspectrum(LombScargleCrossspectrum):
     ):
         """Build a multiband spectrum from a :class:`stingray.StingrayTimeseries`.
 
-        Each band is one array attribute of ``ts``. All bands share the time
+        Each band is one array attribute of ``ts1``. All bands share the time
         stamps, the GTIs and the time resolution of the input, so they are
         synchronous; for asynchronous bands, pass a list of light curves to the
         constructor instead.
 
+        The first parameters are those of
+        :meth:`stingray.crossspectrum.Crossspectrum.from_stingray_timeseries`,
+        kept so that this loader can replace it: ``ts1`` is the input time
+        series, and the rest must be left at their defaults. ``ts2``,
+        ``ts1``'s single ``flux_attr`` and the averaging options of that loader
+        have no multiband meaning, so passing them raises a ``TypeError``
+        instead of building a spectrum from the wrong data.
+
         Parameters
         ----------
-        ts : :class:`stingray.StingrayTimeseries`
+        ts1 : :class:`stingray.StingrayTimeseries`
             The time series with one array attribute per band.
-
-        flux_attrs : str or iterable of str
-            The attribute holding one band, or one attribute name per band.
 
         Other Parameters
         ----------------
+        flux_attrs : str or iterable of str
+            The attribute holding one band, or one attribute name per band.
+
         error_flux_attrs : str, iterable of str or ``None``, optional
             The attributes holding the uncertainties, one entry per band.
             Entries can be ``None`` for bands without uncertainties, which are
@@ -611,14 +729,16 @@ class MultibandLombScargleCrossspectrum(LombScargleCrossspectrum):
         band_labels : iterable of str, optional, default ``None``
             The labels of the bands. Defaults to ``flux_attrs``.
 
+        gti : ``[[gti0_0, gti0_1], ...]``, optional, default ``None``
+            Good time intervals to use instead of the ones in ``ts1``.
+
         norm, method, min_freq, max_freq, df, oversampling, skip_checks
             As in the class constructor.
 
         Returns
         -------
         spectrum : :class:`MultibandLombScargleCrossspectrum`
-            The multiband spectrum of the input time series, of the class this
-            is called on.
+            The multiband spectrum of the input time series.
 
         Examples
         --------
@@ -635,35 +755,32 @@ class MultibandLombScargleCrossspectrum(LombScargleCrossspectrum):
         ...     dt=0.1,
         ... )
         >>> mbc = MultibandLombScargleCrossspectrum.from_stingray_timeseries(
-        ...     ts, ["band0", "band1"]
+        ...     ts, flux_attrs=["band0", "band1"]
         ... )
         >>> mbc.n_bands
         2
         >>> mbc.band_labels
         ['band0', 'band1']
         """
-        if not isinstance(ts, StingrayTimeseries):
-            raise TypeError("The input time series must be a StingrayTimeseries object")
-        if (ts.dt is None or ts.dt == 0) and max_freq is None:
-            raise ValueError("The time series has no dt. Set ts.dt or pass max_freq")
-
-        lcs, default_labels = _lightcurves_from_timeseries(
-            ts,
+        _reject_single_band_only_args(
+            ts2,
+            flux_attr,
+            error_flux_attr,
+            segment_size,
+            power_type,
+            silent,
+            fullspec,
+            use_common_mean,
+            channels_overlap,
+        )
+        return _multiband_from_stingray_timeseries(
+            MultibandLombScargleCrossspectrum,
+            ts1,
             flux_attrs,
             error_flux_attrs=error_flux_attrs,
-            skip_checks=skip_checks,
-        )
-        if band_labels is None:
-            band_labels = default_labels
-        else:
-            band_labels = list(band_labels)
-            if len(band_labels) != len(lcs):
-                raise ValueError("band_labels must have the same length as flux_attrs")
-
-        return cls(
-            lcs,
             band_labels=band_labels,
             norm=norm,
+            gti=gti,
             method=method,
             min_freq=min_freq,
             max_freq=max_freq,
@@ -1102,6 +1219,86 @@ class MultibandLombScarglePowerspectrum(MultibandLombScargleCrossspectrum):
             variance=variance,
             norm=norm,
             power_type="all",
+        )
+
+    @staticmethod
+    def from_stingray_timeseries(
+        ts1,
+        ts2=None,
+        flux_attr=None,
+        error_flux_attr=None,
+        segment_size=None,
+        norm="none",
+        power_type="all",
+        silent=False,
+        fullspec=False,
+        use_common_mean=True,
+        gti=None,
+        channels_overlap=False,
+        flux_attrs=None,
+        error_flux_attrs=None,
+        band_labels=None,
+        method="fast",
+        min_freq=None,
+        max_freq=None,
+        df=None,
+        oversampling=5,
+        skip_checks=False,
+    ):
+        """Build a multiband periodogram from a :class:`stingray.StingrayTimeseries`.
+
+        Same as
+        :meth:`MultibandLombScargleCrossspectrum.from_stingray_timeseries`,
+        returning a periodogram. The first parameters are kept for compatibility
+        with :meth:`stingray.crossspectrum.Crossspectrum.from_stingray_timeseries`
+        and must be left at their defaults; the bands are selected with
+        ``flux_attrs``.
+
+        Examples
+        --------
+        >>> import numpy as np
+        >>> from stingray import StingrayTimeseries
+        >>> from stingray.multiband_lombscargle import MultibandLombScarglePowerspectrum
+        >>> time = np.arange(1000) * 0.1
+        >>> ts = StingrayTimeseries(
+        ...     time,
+        ...     array_attrs=dict(
+        ...         band0=10 + 5 * np.sin(2 * np.pi * 0.3 * time),
+        ...         band1=10 + 5 * np.cos(2 * np.pi * 0.3 * time),
+        ...     ),
+        ...     dt=0.1,
+        ... )
+        >>> mbp = MultibandLombScarglePowerspectrum.from_stingray_timeseries(
+        ...     ts, flux_attrs=["band0", "band1"], norm="leahy"
+        ... )
+        >>> mbp.n_bands
+        2
+        """
+        _reject_single_band_only_args(
+            ts2,
+            flux_attr,
+            error_flux_attr,
+            segment_size,
+            power_type,
+            silent,
+            fullspec,
+            use_common_mean,
+            channels_overlap,
+        )
+        return _multiband_from_stingray_timeseries(
+            MultibandLombScarglePowerspectrum,
+            ts1,
+            flux_attrs,
+            error_flux_attrs=error_flux_attrs,
+            band_labels=band_labels,
+            norm=norm,
+            gti=gti,
+            method=method,
+            min_freq=min_freq,
+            max_freq=max_freq,
+            df=df,
+            oversampling=oversampling,
+            skip_checks=skip_checks,
         )
 
     def _initialize_multiband_empty(self) -> None:
