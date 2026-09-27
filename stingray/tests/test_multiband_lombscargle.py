@@ -4,6 +4,7 @@ from typing import Any, Optional, TypeVar, cast
 
 
 from stingray.events import EventList
+from stingray.base import StingrayTimeseries
 from stingray.lightcurve import Lightcurve
 from stingray.lombscargle import LombScargleCrossspectrum, LombScarglePowerspectrum
 from stingray.multiband_lombscargle import (
@@ -468,3 +469,115 @@ class TestMultibandLombScargleCrossspectrum:
         assert mbc.n_bands is None
         with pytest.raises(ValueError, match="empty multiband periodogram"):
             mbc.lag_spectrum()
+
+
+class TestMultibandFromStingrayTimeseries:
+    @classmethod
+    def setup_class(cls):
+        cls.dt = 0.1
+        cls.time = np.arange(1000) * cls.dt
+        cls.freq_true = 0.237
+        cls.counts = {
+            label: rng.poisson(20 + amplitude * np.sin(2 * np.pi * cls.freq_true * cls.time))
+            for label, amplitude in [("band0", 3), ("band1", 6), ("band2", 2)]
+        }
+        cls.errors = {label: np.full(cls.time.size, 1.0) for label in cls.counts}
+
+    def _ts(self, with_errors=False):
+        attrs = dict(self.counts)
+        if with_errors:
+            attrs.update({f"{label}_err": self.errors[label] for label in self.counts})
+        ts = StingrayTimeseries(self.time, array_attrs=attrs, dt=self.dt)
+        ts.labels = ["band0", "band1", "band2"]
+        return ts
+
+    def test_loader_matches_lightcurve_input(self):
+        flux_attrs = ["band0", "band1", "band2"]
+        mbc = MultibandLombScargleCrossspectrum.from_stingray_timeseries(
+            self._ts(), flux_attrs
+        )
+        lcs = [Lightcurve(self.time, self.counts[label], dt=self.dt) for label in flux_attrs]
+        expected = MultibandLombScargleCrossspectrum(lcs)
+
+        assert mbc.band_labels == flux_attrs
+        assert np.array_equal(_required(mbc.freq), _required(expected.freq))
+        assert np.array_equal(_required(mbc.unnorm_power), _required(expected.unnorm_power))
+        assert np.array_equal(_required(mbc.power), _required(expected.power))
+
+    def test_loader_on_powerspectrum_returns_powerspectrum(self):
+        mbp = MultibandLombScarglePowerspectrum.from_stingray_timeseries(
+            self._ts(), ["band0", "band1", "band2"], norm="leahy"
+        )
+        lcs = [Lightcurve(self.time, self.counts[label], dt=self.dt) for label in self.counts]
+        expected = MultibandLombScarglePowerspectrum(lcs, norm="leahy")
+
+        assert isinstance(mbp, MultibandLombScarglePowerspectrum)
+        assert mbp.type == "powerspectrum"
+        assert np.array_equal(_required(mbp.power), _required(expected.power))
+
+    def test_loader_with_single_attribute_and_labels(self):
+        mbc = MultibandLombScargleCrossspectrum.from_stingray_timeseries(
+            self._ts(), "band0", band_labels=["single"]
+        )
+
+        assert mbc.n_bands == 1
+        assert mbc.band_labels == ["single"]
+        expected = MultibandLombScargleCrossspectrum(
+            [Lightcurve(self.time, self.counts["band0"], dt=self.dt)], band_labels=["single"]
+        )
+        assert np.array_equal(_required(mbc.power), _required(expected.power))
+
+    def test_loader_with_error_columns(self):
+        ts = self._ts(with_errors=True)
+        mbc = MultibandLombScargleCrossspectrum.from_stingray_timeseries(
+            ts, ["band0", "band1"], error_flux_attrs=["band0_err", "band1_err"]
+        )
+        lcs = [
+            Lightcurve(
+                self.time,
+                self.counts[label],
+                err=self.errors[label],
+                err_dist="gauss",
+                dt=self.dt,
+            )
+            for label in ["band0", "band1"]
+        ]
+        expected = MultibandLombScargleCrossspectrum(lcs)
+
+        assert mbc.err_dist == "gauss"
+        assert np.array_equal(_required(mbc.power), _required(expected.power))
+
+    def test_loader_invalid_inputs(self):
+        with pytest.raises(TypeError, match="must be a StingrayTimeseries"):
+            MultibandLombScargleCrossspectrum.from_stingray_timeseries(
+                cast(Any, [1, 2, 3]), "band0"
+            )
+
+        ts = self._ts()
+        with pytest.raises(ValueError, match="no 'nope' attribute"):
+            MultibandLombScargleCrossspectrum.from_stingray_timeseries(ts, "nope")
+        with pytest.raises(ValueError, match="at least one band"):
+            MultibandLombScargleCrossspectrum.from_stingray_timeseries(ts, [])
+        with pytest.raises(ValueError, match="same length as flux_attrs"):
+            MultibandLombScargleCrossspectrum.from_stingray_timeseries(
+                ts, ["band0", "band1"], error_flux_attrs=["band0_err"]
+            )
+        with pytest.raises(ValueError, match="same length as flux_attrs"):
+            MultibandLombScargleCrossspectrum.from_stingray_timeseries(
+                ts, ["band0", "band1"], band_labels=["only_one"]
+            )
+        with pytest.raises(ValueError, match="no 'missing_err' attribute"):
+            MultibandLombScargleCrossspectrum.from_stingray_timeseries(
+                ts, ["band0"], error_flux_attrs=["missing_err"]
+            )
+
+    def test_loader_requires_dt_or_max_freq(self):
+        ts = self._ts()
+        ts.dt = 0
+        with pytest.raises(ValueError, match="has no dt"):
+            MultibandLombScargleCrossspectrum.from_stingray_timeseries(ts, "band0")
+
+        mbc = MultibandLombScargleCrossspectrum.from_stingray_timeseries(
+            ts, "band0", max_freq=1.0
+        )
+        assert _required(mbc.n_bands) == 1
